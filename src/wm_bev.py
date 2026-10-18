@@ -18,6 +18,7 @@
 """
 import argparse
 import json
+import math
 import sys
 import time
 import types
@@ -35,6 +36,8 @@ import models                                                     # noqa: E402  
 RES, T, B, H = 64, 24, 16, 10            # 화면, 학습 구간(4.8초), 배치, 상상 길이(2초)
 CONT_SCALE, TERM_FRAC = 5.0, 0.5          # 충돌(종료) 손실 가중치, 충돌로 끝나는 구간을 뽑는 비율 (--cont-scale, --term-frac)
 CHAN_OFF = ""                             # 끄는 BEV 채널 (--chan-off, 예 "R" 또는 "RB") — 입력·복원 모두 0으로
+SEED = 0                                  # 학습 난수 (배치 뽑기·모델 시작값) — --seed
+MOTION = False                            # v6: R 채널 = 0.2초 전 장애물(G)을 AGV 움직임만큼 옮긴 것 (--motion) — 움직임을 한 장에서 보이게
 IMG_SCALE = 1.0                           # 화면 복원 손실 가중치 (--img-scale) — 꽉 찬 v5 BEV는 화면 손실이 v4의 10~30배라 충돌 신호를 묻는다
 VAL_MAX = 10 ** 9                         # 학습 중 검증 에피소드 수 상한 (--val-max; v5 = 100)
 CAMS, BEV_MARGIN = 1, 0.15                 # 데이터의 깊이 카메라 수, BEV 초록을 지운 지도 둘레 (--cams, --bev-margin; v5 = 3, 0)
@@ -52,10 +55,38 @@ def load(data: Path):
             e = {"ep": int(f.stem[2:]), "bev": z["bev"], "act": (z["act"] / ACT_SCALE).astype(np.float32),
                  "term": z["term"].astype(np.float32)}
             e["img"] = np.concatenate([z["bev"], z["rgb"]], -1) if CH == 6 else chan_off(z["bev"], CHAN_OFF)   # 모델 입력
+            if MOTION:
+                e["img"] = with_motion(e["img"], z["bev"], z["est"])
         except Exception:                         # noqa: BLE001
             continue
         eps["val" if e["ep"] % 10 == 0 else "train"].append(e)
     return eps
+
+
+def warp_prev(prev_g, pose0, pose1):
+    """0.2초 전 장애물 칸(64×64, 그때 AGV 기준)을 지금 AGV 기준으로 옮긴다 — 지금 칸마다 그때 어느 칸이었나를 찾아 가져옴."""
+    fwd = (BEV_ROW0 - np.arange(RES)[:, None] - 0.5) * BEV_CELL
+    left = (RES / 2 - np.arange(RES)[None, :] - 0.5) * BEV_CELL
+    x1, y1, h1 = pose1
+    X = x1 + math.cos(h1) * fwd - math.sin(h1) * left
+    Y = y1 + math.sin(h1) * fwd + math.cos(h1) * left
+    x0, y0, h0 = pose0
+    dx, dy = X - x0, Y - y0
+    f0, l0 = math.cos(h0) * dx + math.sin(h0) * dy, -math.sin(h0) * dx + math.cos(h0) * dy
+    r, q = np.floor(BEV_ROW0 - f0 / BEV_CELL).astype(int), np.floor(RES / 2 - l0 / BEV_CELL).astype(int)
+    ok = (r >= 0) & (r < RES) & (q >= 0) & (q < RES)
+    out = np.zeros((RES, RES), np.uint8)
+    out[ok] = prev_g[r[ok], q[ok]]
+    return out
+
+
+def with_motion(img, bev, est):
+    """R 채널 = 0.2초 전 G를 지금 기준으로 옮긴 것 (첫 칸은 0). img는 이미 R을 끈 모델 입력."""
+    img = np.array(img, copy=True)
+    img[0, ..., 0] = 0
+    for t in range(1, len(bev)):
+        img[t, ..., 0] = warp_prev(bev[t - 1][..., 1], est[t - 1], est[t])
+    return img
 
 
 def chan_off(bev, off):
@@ -215,11 +246,13 @@ def train(data: Path, out: Path, steps: int):
     eps = load(data)
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps({"ch": CH, "cont_scale": CONT_SCALE, "term_frac": TERM_FRAC,
-                                                 "cams": CAMS, "bev_margin": BEV_MARGIN, "img_scale": IMG_SCALE, "chan_off": CHAN_OFF}))
+                                                 "cams": CAMS, "bev_margin": BEV_MARGIN, "img_scale": IMG_SCALE, "chan_off": CHAN_OFF,
+                                                 "motion": MOTION}))
     print(f"학습 {len(eps['train'])}편 (충돌 {int(sum(e['term'][-1] for e in eps['train']))}) · "
           f"검증 {len(eps['val'])}편 (충돌 {int(sum(e['term'][-1] for e in eps['val']))})", flush=True)
+    torch.manual_seed(SEED)
     wm = build()
-    rng, t0, log = np.random.default_rng(0), time.time(), []
+    rng, t0, log = np.random.default_rng(SEED), time.time(), []
     for step in range(1, steps + 1):
         _, _, m = wm._train(batch(eps["train"], rng))
         if step % 200 == 0:
@@ -274,6 +307,7 @@ class Lookahead:
         cfg = json.loads(cfg.read_text()) if cfg.exists() else {}
         self.ch, self.cams, self.bev_margin = cfg.get("ch", 3), cfg.get("cams", 1), cfg.get("bev_margin", 0.15)
         self.chan_off = cfg.get("chan_off", "")
+        self.motion, self.prev = cfg.get("motion", False), None    # v6: 0.2초 전 장애물 (G, 그때 위치)
         self.wm = build(self.ch)
         self.wm.load_state_dict(torch.load(ckpt, map_location=DEV))
         self.wm.eval()
@@ -283,11 +317,15 @@ class Lookahead:
         self.calib = next((r.get("calib") for r in rows if f"wm_{r['step']}.pt" == ckpt.name), None)
 
     def reset(self):
-        self.state = None
+        self.state, self.prev = None, None
 
     @torch.no_grad()
-    def observe(self, bev, act, rgb=None):
+    def observe(self, bev, act, rgb=None, pose=None):
         img = np.concatenate([bev, rgb], -1) if self.ch == 6 else chan_off(np.asarray(bev), self.chan_off)
+        if self.motion:                                           # 학습과 같게: R = 0.2초 전 G를 지금 기준으로
+            img = np.array(img, copy=True)
+            img[..., 0] = warp_prev(self.prev[0], self.prev[1], pose) if (self.prev is not None and pose is not None) else 0
+            self.prev = (np.asarray(bev)[..., 1].copy(), pose)
         data = self.wm.preprocess({"image": img[None, None],
                                    "action": (np.asarray(act, np.float32) / ACT_SCALE)[None, None],
                                    "is_first": np.array([[float(self.state is None)]], np.float32),
@@ -310,8 +348,47 @@ class Lookahead:
         return list(zip(np.atleast_1d(risk).tolist(), t_hit.mean(1).tolist()))
 
 
+class Ensemble:
+    """v7: 따로 학습한 월드모델 여럿의 (보정된) 위험을 평균 — 같은 방법으로 학습해도 모델마다 멈춤·충돌 경향이 크게 달라서(v6 분석),
+    한 번의 학습 결과에 기대지 않게 한다. 구성원마다 자기 입력 설정(움직임 채널 등)·보정값을 그대로 쓴다."""
+
+    def __init__(self, ckpts, samples=8):
+        self.members = [Lookahead(Path(c), samples) for c in ckpts]
+        m0 = self.members[0]
+        assert all((m.cams, m.bev_margin, m.ch) == (m0.cams, m0.bev_margin, m0.ch) for m in self.members), "구성원의 BEV 설정이 다름"
+        self.ch, self.cams, self.bev_margin, self.state = m0.ch, m0.cams, m0.bev_margin, None
+
+    def reset(self):
+        for m in self.members:
+            m.reset()
+        self.state = None
+
+    def observe(self, bev, act, rgb=None, pose=None):
+        for m in self.members:
+            m.observe(bev, act, rgb, pose=pose)
+        self.state = self.members[0].state
+
+    def risks(self, cands):
+        R = np.array([m.risks(cands) for m in self.members])        # (구성원, 후보, 2)
+        return [tuple(x) for x in R.mean(0).tolist()]
+
+
+def look_from(path, samples=8):
+    """--wm-ckpt: .pt 하나 = Lookahead · .txt (줄마다 .pt 경로) = Ensemble."""
+    path = Path(path)
+    if path.suffix == ".txt":
+        return Ensemble([ln.strip() for ln in path.read_text().splitlines() if ln.strip()], samples)
+    return Lookahead(path, samples)
+
+
 def selftest():
     """데이터 없이: 가짜 에피소드 3편으로 배치·상상·평가가 모양대로 도는지, AUROC 계산이 맞는지."""
+    g = np.zeros((RES, RES), np.uint8)
+    g[20, 40] = 255
+    assert warp_prev(g, (0, 0, 0), (0, 0, 0))[20, 40] == 255                         # 안 움직이면 그대로
+    assert warp_prev(g, (0, 0, 0), (BEV_CELL, 0, 0))[21, 40] == 255                 # 0.15m 앞으로 가면 한 줄 가까워짐
+    assert warp_prev(g, (0, 0, 0), (0, BEV_CELL, 0))[20, 41] == 255                 # 0.15m 왼쪽으로 가면 한 칸 오른쪽에 보임
+
     assert auroc(np.array([0.1, 0.4, 0.35, 0.8]), np.array([0, 0, 1, 1])) == 0.75
     cal = platt(np.r_[np.full(90, 0.5), np.full(10, 0.9)], np.r_[np.zeros(85), np.ones(5), np.zeros(5), np.ones(5)])
     cp = calibrated([0.5, 0.9], cal)
@@ -354,15 +431,18 @@ if __name__ == "__main__":
     ap.add_argument("--val-max", type=int, default=10 ** 9, help="학습 중 2,000스텝마다 검증할 에피소드 수 상한 (긴 v5 에피소드 = 100)")
     ap.add_argument("--cams", type=int, default=1, help="데이터의 깊이 카메라 수 (v5 = 3, 360°) — config.json에 적어 주행 때 같은 BEV를 만든다")
     ap.add_argument("--bev-margin", type=float, default=0.15, help="BEV 초록을 지도 몇 m 안에서 지웠나 (v5 = 0, 안 지움)")
+    ap.add_argument("--seed", type=int, default=0, help="학습 난수 (같은 설정 다시 돌려 차이가 우연인지 볼 때)")
+    ap.add_argument("--motion", action="store_true", help="v6: R 채널에 0.2초 전 장애물(AGV 움직임만큼 옮김)")
     ap.add_argument("--train", action="store_true")
     ap.add_argument("--eval", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--show", type=int, nargs="*", help="검증 충돌 에피소드 몇 편을 그림으로 (충돌 1.4초 전 시점)")
     a = ap.parse_args()
     CONT_SCALE, TERM_FRAC = a.cont_scale, a.term_frac
-    CAMS, BEV_MARGIN, VAL_MAX, IMG_SCALE, CHAN_OFF = a.cams, a.bev_margin, a.val_max, a.img_scale, a.chan_off
+    CAMS, BEV_MARGIN, VAL_MAX, IMG_SCALE, CHAN_OFF, MOTION, SEED = a.cams, a.bev_margin, a.val_max, a.img_scale, a.chan_off, a.motion, a.seed
     if a.eval and (a.out.expanduser() / "config.json").exists():
         CHAN_OFF = json.loads((a.out.expanduser() / "config.json").read_text()).get("chan_off", "")
+        MOTION = json.loads((a.out.expanduser() / "config.json").read_text()).get("motion", False)
     CH = 6 if a.rgb else 3
     if a.eval and (a.out.expanduser() / "config.json").exists():              # 평가는 학습 때 채널을 따른다
         CH = json.loads((a.out.expanduser() / "config.json").read_text())["ch"]

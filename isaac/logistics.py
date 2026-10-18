@@ -21,6 +21,7 @@ import subprocess
 import sys
 import random
 import time
+import zlib
 from pathlib import Path
 
 from isaacsim import SimulationApp
@@ -60,10 +61,15 @@ ap.add_argument("--smooth", action="store_true", help="명령에 가속도 제�
 ap.add_argument("--hyb-slow", default="", help="--hybrid: 확정 안 된 물체가 앞 D m(옆 1.2m) 안이면 V m/s까지만 (예 2.5:0.6) — 빠른 지게차 대비")
 ap.add_argument("--reach", action="store_true", help="--collect5: 실제 세계(바닥 물건 포함)로 목적지까지 길이 없는 장면은 버림")
 ap.add_argument("--data-dir", default="wm_data5b", help="--collect5: 저장 폴더 이름")
+ap.add_argument("--rand-v6", action="store_true", help="v6 수집: 무작위 속도 주행에 휘어 뒤로 빠지기(25%)·크게 꺾기(20%) 구간을 섞고 무작위 주행 비중을 높인다 (후진·회전 데이터 보강)")
 ap.add_argument("--real-motion", action="store_true", help="사람·지게차 움직임을 실제처럼: 둥글게 꺾기·가감속·커브 감속·서서 돌아서기, 최고 속도 사람 1.4·지게차 2.0m/s")
 ap.add_argument("--eval5", action="store_true", help="v5 평가 (eval_scenes 장면 × --conds)")
 ap.add_argument("--zones", default="", help="--hazards에서 이 구역들만 (쉼표로, 병렬로 나눠 돌릴 때 — --tag도 따로)")
 ap.add_argument("--eval-seeds", default="0:3", help="--eval5 배치 번호 범위 a:b (기본 = 시험 세트 0~2, 영상 후보 찾기는 새 번호)")
+ap.add_argument("--fixed-delay", type=float, default=0.0, help="평가 v2: 앞보기 판단을 계산 시간 대신 고정 지연(ms) 뒤 적용 (예 50 = Jetson Orin 44ms) — 부하에 따라 결과가 흔들리지 않게")
+ap.add_argument("--rep", type=int, default=-1, help="평가 v2: 반복 번호 — 장면·반복마다 모델 난수(상상 샘플)를 고정해 재현되게 (-1이면 고정 안 함)")
+ap.add_argument("--spawn-check", action="store_true", help="평가 v2: 출발할 때 AGV와 0.3m 안에 놓인 물체는 뺀다 (0초 충돌 버그)")
+ap.add_argument("--evade", action="store_true", help="v6 2단계: 앞보기 후보에 '뒤로 빠지며 왼쪽·오른쪽' 2개를 더한다 (Dreamer, 경로 후보와 함께)")
 ap.add_argument("--rule-first", action="store_true", help="--eval5: 규칙이 부딪힌 장면만 다른 조건도 돌린다 (영상 후보 찾기)")
 ap.add_argument("--only", default="", help="--hazards에서 한 장면만: 구역:seed (예: A-3:1)")
 ap.add_argument("--env", default="", help="다른 창고: build_fc.py가 만든 *_env.json (USD·입구·구역·경로·랙 줄). 비우면 Simple_Warehouse")
@@ -74,6 +80,8 @@ ap.add_argument("--goal", default="", help="--demo 목적지 칸 이름 (예 A7-
 ap.add_argument("--demo-seed", type=int, default=1, help="--demo 무작위 배치 번호 (같은 번호 = 같은 장면)")
 ap.add_argument("--kind", default="random", help="--demo 위험 상황에서 덮치는 종류 (random 또는 KINDS13 중 하나)")
 ap.add_argument("--wait", type=int, default=0, help="--demo --stream: 출발 전 기다리는 초 (맥북에서 접속할 시간)")
+ap.add_argument("--eval-kinds", default="", help="--eval5 위험 장면의 종류를 이것만 돌아가며 (예: emerge,hesitate,forklift,stopgo — 어려운 장면 평가 A, 10-18)")
+ap.add_argument("--dump-data", action="store_true", help="--eval5: 입력(BEV·행동·위치)·후보·판단 기록을 pkl로 — 다른 모델에 같은 입력을 넣어 다시 계산 (v7 원인 분석)")
 ap.add_argument("--dump-vis", action="store_true", help="--demo: 0.2초마다 3인칭·앞 카메라·깊이·BEV·행동을 npz로 (발표 그림용)")
 ap.add_argument("--top-cam", action="store_true", help="영상용 카메라를 AGV 위 9m 내려다보기로 (640×640, GIF는 이 화면만)")
 ap.add_argument("--follow-cam", type=float, default=0.0, help="영상용 카메라가 AGV 위 H m를 따라가며 내려다봄 (창고 기준 방향 고정 = 길찾기 지도와 같은 방향, 천장보다 낮게)")
@@ -1010,6 +1018,7 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
     hit_obj = None
     rec, cmds = {k: [] for k in ("bev", "rgb", "act", "gap", "pose")}, []
     acc, nacc, factor, f_until = np.zeros(2), 0, 1.0, 0.0
+    rmode, rv, rw = "scale", 0.0, 0.0                               # --rand-v6: scale(기존) · back(휘어 후진) · weave(크게 꺾기)
     wall0 = time.time()
 
     def snap(t, x, y, yaw, ca, rec_step, est):
@@ -1136,16 +1145,18 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
         if n % (sense_every if (sense or record) else REC_EVERY) == 0:
             obs, free = snap(t, x, y, yaw, ca, n % REC_EVERY == 0, est)
             if look is not None and n % REC_EVERY == 0 and navi.pp is not None:
-                c0 = time.perf_counter()
+                c0, cap_w = time.perf_counter(), 0.0
                 if isinstance(look, nav.Tracker):
                     look.update(t, navi.unconfirmed(obs) if len(obs) else obs)   # 확정된 정지 물체는 빼고 추적
                     ahead = np.r_[[est[:2]], navi.pp.path[navi.pp.k:navi.pp.k + 60]]
                     risks = look.risks(ahead, 1.0, front=BODY_FRONT, back=-BODY_BACK, half_w=BODY_HALF_W)
                 else:
-                    look.observe(look_bev, rec["act"][-1], rec["rgb"][-1])   # 모델이 학습한 BEV · RGB-D 모델이면 RGB도
+                    look.observe(look_bev, rec["act"][-1], rec["rgb"][-1], pose=est)   # 모델이 학습한 BEV · RGB-D 모델이면 RGB도 · v6 움직임 채널은 위치도
                     kappa = last_w / last_v if last_v > 0.05 else 0.0
                     if args.pathcand:                                # 후보마다 경로를 그 속도로 2초 따라가는 행동열
                         cands = np.array([path_rollout(navi.pp, *est, sp) for sp in nav.SPEEDS], np.float32)
+                        if args.evade:                               # v6: 뒤로 빠지며 왼쪽·오른쪽 (2초 내내 같은 행동)
+                            cands = np.concatenate([cands, np.array([[e] * cands.shape[1] for e in nav.EVADE], np.float32)])
                         risks = look.risks(cands)
                     else:
                         risks = look.risks([(sp, kappa * sp if sp > 0 else 0.0) for sp in nav.SPEEDS])
@@ -1158,28 +1169,31 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
                     else:
                         up_n = 0
                     prev_cap = cap
+                elif args.evade and not isinstance(look, nav.Tracker) and len(risks) == len(nav.SPEEDS) + len(nav.EVADE):
+                    cap, cap_w = nav.choose_with_evade(risks, args.tau)
                 else:
                     cap = nav.choose_speed(risks, args.tau)
                 raw_cap = cap
                 if args.escape:                                     # 교착 탈출: 4초 넘게 정지만 고르고 규칙 정지 구역이 비었으면 천천히 지나감
                     still_since = (still_since if still_since is not None else t) if cap <= 0 else None
                     if still_since is not None and t - still_since > 4.0 and navi.limit != 0.0:
-                        cap = 0.3
+                        cap, cap_w = 0.3, 0.0
                 if args.log_look:
-                    look_log.append({"t": round(t, 2), "risk": [round(float(q[0]), 3) for q in risks], "pick": raw_cap, "cap": cap})
+                    look_log.append({"t": round(t, 2), "risk": [round(float(q[0]), 3) for q in risks], "pick": raw_cap, "cap": cap, "w": cap_w})
                 ms = (time.perf_counter() - c0) * 1000
                 compute_ms.append(ms)
-                pending = (n + max(1, math.ceil(ms / 1000 * FPS)), cap)   # 계산 시간만큼 늦게 적용
-                if vis and getattr(look, "state", None) is not None:  # 발표용: 판단 시간을 잰 뒤라 주행에 영향 없음
+                lat = args.fixed_delay if args.fixed_delay > 0 else ms     # 평가 v2: 고정 지연
+                pending = (n + max(1, math.ceil(lat / 1000 * FPS)), cap, cap_w)   # 계산 시간만큼 늦게 적용
+                if (vis or args.dump_data) and getattr(look, "state", None) is not None:  # 발표용·원인 분석: 판단 시간을 잰 뒤라 주행에 영향 없음
                     rec.setdefault("wmlog", []).append({"i": len(rec["pose"]) - 1, "t": round(t, 2), "risk": [float(q[0]) for q in risks],
                                                         "pick": raw_cap, "cap": cap, "delay_ms": round(ms, 1),
                                                         "cands": cands if args.pathcand else None,
                                                         "state": {k_: v_.detach().float().cpu().numpy() for k_, v_ in look.state.items()}})
                 decisions.append(cap)
             if pending is not None and n >= pending[0]:
-                navi.cap, pending = pending[1], None
+                navi.cap, navi.cap_w, pending = pending[1], pending[2], None
         elif look is not None and pending is not None and n >= pending[0]:
-            navi.cap, pending = pending[1], None
+            navi.cap, navi.cap_w, pending = pending[1], pending[2], None
         v, w, done = navi.step(*est, obs if sense else None, free if (sense and free is not None) else ())
         if args.debug and obs is not None and n % FPS == 0:            # 1초마다: 왜 멈추나
             un = navi.unconfirmed(obs) if len(obs) else obs
@@ -1202,8 +1216,18 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
         if rand is not None:
             if t >= f_until:
                 factor, f_until = rand.choice([0.0, 0.3, 0.6, 1.0]), t + rand.uniform(0.8, 2.5)
-            if v > 0:
-                v, w = v * factor, w * factor
+                rmode = "scale"
+                if args.rand_v6:                                    # v6: 후진·회전 데이터 보강 (0.6% → 수%)
+                    u_ = rand.random()
+                    if u_ < 0.25:
+                        rmode, rv, rw = "back", -rand.uniform(0.15, 0.3), rand.uniform(-0.6, 0.6)
+                        f_until = t + rand.uniform(0.5, 1.5)
+                    elif u_ < 0.45:
+                        rmode, rw = "weave", rand.uniform(-0.5, 0.5)
+            if rmode == "back":
+                v, w = rv, rw
+            elif v > 0:
+                v, w = v * factor, w * factor + (rw if rmode == "weave" else 0.0)
         if done:
             break
         if args.smooth:                                             # 가속도 제한 (실제 AGV처럼 부드럽게)
@@ -1312,7 +1336,7 @@ def hazards(out: Path, kinds, conds):
     if "wm" in conds:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
         import wm_bev
-        wm = wm_bev.Lookahead(Path(args.wm_ckpt).expanduser())
+        wm = wm_bev.look_from(Path(args.wm_ckpt).expanduser())   # .txt = v7 앙상블
     for kind in kinds:
         res_dir = out / ("hazards" + args.tag) / kind
         res_dir.mkdir(parents=True, exist_ok=True)
@@ -1537,7 +1561,7 @@ def collect5(out: Path, n_eps: int, first: int):
             if args.reach and not reachable(full, pool, acts, start, goal):
                 print("wm5 건너뜀", ep, "길 없음 (실제 세계 + 바닥 물건)", flush=True)   # 학습 데이터에서 뺀다 (사용자 10-09)
                 continue
-            policy = rng.choices(["respond", "random", "none", "random_blind"], [35, 35, 15, 15])[0]
+            policy = rng.choices(["respond", "random", "none", "random_blind"], [25, 45, 10, 20] if args.rand_v6 else [35, 35, 15, 15])[0]
             yaw0 = START_YAW if sname == "입구" else math.atan2(path[1][1] - path[0][1], path[1][0] - path[0][0])
             t0 = time.time()
             r, frames = drive(sim, start, goal, fine, acts, sense=policy in ("respond", "random"), yaw0=yaw0,
@@ -1615,7 +1639,7 @@ def demo5(out: Path, conds):
     if "wm" in conds:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
         import wm_bev
-        wm = wm_bev.Lookahead(Path(args.wm_ckpt).expanduser())
+        wm = wm_bev.look_from(Path(args.wm_ckpt).expanduser())   # .txt = v7 앙상블
     slots = {k: tuple(v) for k, v in ENV_JSON["slots"].items()}
     for nm in (args.start, args.goal):
         if nm != "입구" and nm not in slots:
@@ -1678,7 +1702,7 @@ def eval5(out: Path, conds):
     if "wm" in conds:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
         import wm_bev
-        wm = wm_bev.Lookahead(Path(args.wm_ckpt).expanduser())
+        wm = wm_bev.look_from(Path(args.wm_ckpt).expanduser())   # .txt = v7 앙상블
     res_dir = out / ("eval5" + args.tag)
     res_dir.mkdir(parents=True, exist_ok=True)
     cm = full.coarse(0.1)
@@ -1692,19 +1716,34 @@ def eval5(out: Path, conds):
         path = nav.plan(cm, start, goal, robot_r=ROBOT_R, soft_r=1.5)
         if path is None:
             continue
-        acts, kind, ykind, blocked = scene5(rng, typ, KINDS13[(ri * 3 + seed) % len(KINDS13)] if typ == "danger" else None,
+        kinds_ = args.eval_kinds.split(",") if args.eval_kinds else KINDS13
+        acts, kind, ykind, blocked = scene5(rng, typ, kinds_[(ri * 3 + seed) % len(kinds_)] if typ == "danger" else None,
                                             path, full, pool, start, goal)
         yaw0 = START_YAW if sname == "입구" else math.atan2(path[1][1] - path[0][1], path[1][0] - path[0][0])
+        dropped = 0
+        if args.spawn_check:                                         # 평가 v2: 출발 자리에 겹친 물체 빼기 (0초 충돌 버그)
+            if args.real_motion:
+                realize_all(acts, pool, full)                         # 실제 출발 위치로 (drive에서 다시 하지 않음)
+            keep = []
+            for a in acts:
+                (ax, ay), ahd, _ = along_t(a["move"], 0.0) if a.get("move") else ((a["x"], a["y"]), a["heading"], None)
+                if rect_gap(start[0], start[1], yaw0, ax, ay, ahd, pool[a["kind"]][a["i"]]["half"]) < 0.3:
+                    dropped += 1
+                    continue
+                keep.append(a)
+            acts = keep
         scen = {"env": env, "route": f"{sname}->{gname}", "ri": ri, "seed": seed, "type": typ, "danger": kind, "yielder": ykind,
-                "blocked": blocked, "n_acts": len(acts)}
+                "blocked": blocked, "n_acts": len(acts), "dropped": dropped}
         for cond in conds:
             if args.rule_first and cond != "respond" and not (scen.get("respond") or {}).get("contact"):
                 continue                                            # 영상 후보 찾기: 규칙이 무사하면 건너뜀
-            look = {"wm": wm}.get(cond)
+            look = nav.Tracker() if cond == "cv" else {"wm": wm}.get(cond)   # cv = 등속 예측 기준선 (B′)
+            if args.rep >= 0 and wm is not None:                       # 평가 v2: 상상 샘플 난수 고정 (장면·반복마다)
+                wm_bev.torch.manual_seed(zlib.crc32(f"{env}-{ri}-{seed}-{typ}-{cond}-{args.rep}".encode()))
             run_acts = [dict(a, move=dict(a["move"])) if a.get("move") else dict(a) for a in acts]
             r, frames = drive(sim, start, goal, fine, run_acts, cond != "none", yaw0=yaw0, look=look, t_max=150.0, truth=full,
-                              vis=args.dump_vis, record=args.dump_vis)
-            if args.dump_vis and "data" in r:                       # 발표용 긴 영상: 주행 화면·깊이·2D 지도·상상·길찾기 지도 (make_panel_1012.py)
+                              vis=args.dump_vis, record=args.dump_vis or args.dump_data)
+            if (args.dump_vis or args.dump_data) and "data" in r:   # 발표용 긴 영상: 주행 화면·깊이·2D 지도·상상·길찾기 지도 (make_panel_1012.py)
                 with gzip.open(res_dir / f"r{ri}_s{seed}_{typ}_{cond}_vis.pkl.gz", "wb") as f_:
                     pickle.dump({**r["data"], "view": np.stack(frames) if frames else None, "env": env, "ri": ri, "seed": seed,
                                  "typ": typ, "cond": cond, "follow_cam": args.follow_cam, "start": start, "goal": goal,

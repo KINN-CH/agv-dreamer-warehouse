@@ -179,6 +179,7 @@ class Navigator:
         self.cmap, self.limit, self.dirty, self.since = self.base, None, False, 0
         self.near_seen = self.seen
         self.cap = None                                             # 앞보기(B′·월드모델)가 정한 속도 (음수면 후진)
+        self.cap_w = 0.0                                            # v6: 후진할 때 회전 (뒤로 빠지며 왼쪽·오른쪽)
         self.replans, self.pp, self.r = -1, None, robot_r
         self.replan(*start)
 
@@ -327,7 +328,9 @@ class Navigator:
                     bx, by = x + math.cos(yaw) * (self.back - 0.3), y + math.sin(yaw) * (self.back - 0.3)
                     if self.rear_block or self.cmap.clearance(bx, by) < self.half_w + 0.05:
                         return 0.0, 0.0, False
-                return self.cap, 0.0, False
+                if self.cap_w and self.swept and not self.move_free(x, y, yaw, self.cap, self.cap_w):
+                    return (self.cap, 0.0, False) if self.move_free(x, y, yaw, self.cap, 0.0) else (0.0, 0.0, False)
+                return self.cap, self.cap_w, False
             if v > self.cap:
                 w, v = (w * self.cap / v if v > 0 else w), self.cap
         if self.limit is not None and v > self.limit:
@@ -371,6 +374,24 @@ class Navigator:
 
 
 SPEEDS = (1.0, 0.6, 0.3, 0.0, -0.3)        # 앞보기 후보 속도 (m/s). 음수 = 곧게 후진
+
+
+EVADE = ((-0.3, 0.6), (-0.3, -0.6))          # v6 2단계: 뒤로 빠지며 왼쪽 · 오른쪽으로 돌기 (v m/s, w rad/s)
+
+
+def choose_with_evade(risks, tau=0.05):
+    """risks = SPEEDS 5개 + EVADE 2개 순서의 (위험, 충돌까지 시간). 반환 (v, w).
+    앞으로 갈 수 있으면 가장 빠르게 → 멈춤이 안전하면 멈춤 → 안전한 후진 후보 중 위험이 가장 낮은 것 → 모두 위험하면 가장 오래 버티는 것."""
+    cands = [(v, 0.0) for v in SPEEDS] + list(EVADE)
+    fwd = [c for c, (p, _) in zip(cands, risks) if c[0] > 0 and p < tau]
+    if fwd:
+        return max(fwd)
+    if any(c[0] == 0 and p < tau for c, (p, _) in zip(cands, risks)):
+        return (0.0, 0.0)
+    back = [((p, -t_), c) for c, (p, t_) in zip(cands, risks) if c[0] < 0 and p < tau]
+    if back:
+        return min(back)[1]
+    return max(zip(cands, risks), key=lambda c: (c[1][1], -c[1][0]))[0]
 
 
 def choose_speed(risks, tau=0.1):
@@ -501,6 +522,11 @@ def bev(static: GridMap, x, y, yaw, obs_xy=(), free_xy=(), static_margin=0.15) -
 
 
 def demo():
+    ok5 = [(0.0, 9.0)] * 5
+    assert choose_with_evade([(0.01, 3)] * 5 + [(0.5, 1)] * 2) == (1.0, 0.0)          # 앞이 안전하면 가장 빠르게
+    assert choose_with_evade([(0.9, 1)] * 4 + [(0.9, 1), (0.02, 3), (0.2, 2)]) == (-0.3, 0.6)   # 다 위험하면 안전한 휘어 후진
+    assert choose_with_evade([(0.9, 1)] * 3 + [(0.01, 3), (0.01, 3), (0.0, 3), (0.0, 3)]) == (0.0, 0.0)   # 멈춤이 안전하면 멈춤
+    assert choose_speed(ok5) == 1.0
     occ = np.zeros((60, 60), bool)
     occ[:, 29:31] = True                                            # 가운데 벽
     occ[24:36, 29:31] = False                                       # 벽 사이 1.2m 틈 (칸 0.1m)

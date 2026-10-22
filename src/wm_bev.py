@@ -37,6 +37,8 @@ RES, T, B, H = 64, 24, 16, 10            # 화면, 학습 구간(4.8초), 배치
 CONT_SCALE, TERM_FRAC = 5.0, 0.5          # 충돌(종료) 손실 가중치, 충돌로 끝나는 구간을 뽑는 비율 (--cont-scale, --term-frac)
 CHAN_OFF = ""                             # 끄는 BEV 채널 (--chan-off, 예 "R" 또는 "RB") — 입력·복원 모두 0으로
 SEED = 0                                  # 학습 난수 (배치 뽑기·모델 시작값) — --seed
+CV_CACHE = Path(__file__).resolve().parent.parent / "data" / "v7cv_cache"
+CVCH = False                              # v7: R 채널 = 등속 추적으로 그린 움직이는 물체의 0.2~2초 뒤 위치 (--cvch) — 물리 예측을 입력으로
 MOTION = False                            # v6: R 채널 = 0.2초 전 장애물(G)을 AGV 움직임만큼 옮긴 것 (--motion) — 움직임을 한 장에서 보이게
 IMG_SCALE = 1.0                           # 화면 복원 손실 가중치 (--img-scale) — 꽉 찬 v5 BEV는 화면 손실이 v4의 10~30배라 충돌 신호를 묻는다
 VAL_MAX = 10 ** 9                         # 학습 중 검증 에피소드 수 상한 (--val-max; v5 = 100)
@@ -57,6 +59,9 @@ def load(data: Path):
             e["img"] = np.concatenate([z["bev"], z["rgb"]], -1) if CH == 6 else chan_off(z["bev"], CHAN_OFF)   # 모델 입력
             if MOTION:
                 e["img"] = with_motion(e["img"], z["bev"], z["est"])
+            if CVCH:                                  # 미리 계산해 둔 R 채널 (src/cvch_cache.py — 창고별 랙·벽 지도 사용)
+                e["img"] = np.array(e["img"], copy=True)
+                e["img"][..., 0] = np.load(CV_CACHE / data.name / f"{f.stem}.npy")
         except Exception:                         # noqa: BLE001
             continue
         eps["val" if e["ep"] % 10 == 0 else "train"].append(e)
@@ -86,6 +91,69 @@ def with_motion(img, bev, est):
     img[0, ..., 0] = 0
     for t in range(1, len(bev)):
         img[t, ..., 0] = warp_prev(bev[t - 1][..., 1], est[t - 1], est[t])
+    return img
+
+
+class CvChan:
+    """v7 모델 결합 (10-21): 2D 지도만으로 움직이는 물체를 등속 추적해 0.2~2초 뒤 위치를 그린 채널 (학습·주행 같은 코드).
+    움직이는 물체 후보 = 장애물 칸 중 (AGV가 아는 랙·벽 지도에서 0.3m 밖) 그리고 (1초 전 같은 자리(±1칸)에 없던 것).
+    주행 때 등속 기준선이 지도에 확정된 정지물을 빼는 것과 같은 이유. 이 칸들을 nav.Tracker로 묶어 속도를 잰 뒤,
+    0.2초 간격 미래 위치를 지금 AGV 기준 지도에 찍는다 — 가까운 미래일수록 밝게 (0.2초 255 → 2.0초 25)."""
+    LAG, HOR, VMIN, NMIN, AGE = 5, 10, 0.2, 3, 3       # 덩어리 3칸 이상 · 3번 이상 이어진 것만 (시야 끝 깜빡이는 한 칸 잡음 제외)
+
+    def __init__(self, static=None):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "isaac"))
+        import nav
+        self.trk, self.hist, self.k, self.static = nav.Tracker(), [], 0, static      # static = nav.GridMap (랙·벽 지도) 또는 None
+
+    def _world(self, mask, x, y, c_, s_):
+        r, c = np.nonzero(mask)
+        fwd, left = (BEV_ROW0 - r - 0.5) * BEV_CELL, (RES / 2 - c - 0.5) * BEV_CELL
+        P = np.c_[x + c_ * fwd - s_ * left, y + s_ * fwd + c_ * left]
+        q = np.floor(P / BEV_CELL).astype(np.int64) + (1 << 20)
+        return P, (q[:, 0] << 21) | q[:, 1]
+
+    def step(self, bev, pose):
+        x, y, h = (float(v) for v in pose)
+        c_, s_ = math.cos(h), math.sin(h)
+        bev = np.asarray(bev)
+        P, key = self._world(bev[..., 1] > 0, x, y, c_, s_)
+        moving = np.ones(len(key), bool)
+        if self.static is not None:                               # 지도에 있는 랙·벽 0.3m 안 = 정지물
+            m = self.static
+            i, j = ((P[:, 1] - m.y0) / m.cell).astype(int), ((P[:, 0] - m.x0) / m.cell).astype(int)
+            ok = (i >= 0) & (i < m.occ.shape[0]) & (j >= 0) & (j < m.occ.shape[1])
+            near = np.ones(len(P), bool)
+            near[ok] = m.dist[i[ok], j[ok]] < 0.3
+            moving &= ~near
+        if len(self.hist) == self.LAG:                            # 1초 전 같은 자리(±1칸)에 있던 것은 정지물
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    moving &= ~np.isin(key + (dx << 21) + dy, self.hist[0])
+        else:
+            moving[:] = False                                     # 처음 1초는 아직 모름
+        self.hist = (self.hist + [key])[-self.LAG:]
+        self.trk.update(self.k * 0.2, P[moving])
+        self.k += 1
+        out = np.zeros((RES, RES), np.uint8)
+        for tr in self.trk.tracks:
+            if np.hypot(*tr["v"]) <= self.VMIN or len(tr["pts"]) < self.NMIN or tr["n"] < self.AGE:
+                continue
+            for j in range(self.HOR, 0, -1):                       # 먼 미래부터 — 가까운 미래(밝음)가 덮어씀
+                F = tr["pts"] + tr["v"] * 0.2 * j
+                dx, dy = F[:, 0] - x, F[:, 1] - y
+                rr = np.floor(BEV_ROW0 - (c_ * dx + s_ * dy) / BEV_CELL).astype(int)
+                cc = np.floor(RES / 2 - (-s_ * dx + c_ * dy) / BEV_CELL).astype(int)
+                ok = (rr >= 0) & (rr < RES) & (cc >= 0) & (cc < RES)
+                out[rr[ok], cc[ok]] = np.maximum(out[rr[ok], cc[ok]], int(255 * (1 - (j - 1) / self.HOR)))
+        return out
+
+
+def with_cv(img, bev, est, static=None):
+    """R 채널 = CvChan (에피소드 처음부터 차례로). img는 이미 R을 끈 모델 입력."""
+    img, cc = np.array(img, copy=True), CvChan(static)
+    for t in range(len(bev)):
+        img[t, ..., 0] = cc.step(bev[t], est[t])
     return img
 
 
@@ -247,7 +315,7 @@ def train(data: Path, out: Path, steps: int):
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps({"ch": CH, "cont_scale": CONT_SCALE, "term_frac": TERM_FRAC,
                                                  "cams": CAMS, "bev_margin": BEV_MARGIN, "img_scale": IMG_SCALE, "chan_off": CHAN_OFF,
-                                                 "motion": MOTION}))
+                                                 "motion": MOTION, "cvch": CVCH}))
     print(f"학습 {len(eps['train'])}편 (충돌 {int(sum(e['term'][-1] for e in eps['train']))}) · "
           f"검증 {len(eps['val'])}편 (충돌 {int(sum(e['term'][-1] for e in eps['val']))})", flush=True)
     torch.manual_seed(SEED)
@@ -308,6 +376,8 @@ class Lookahead:
         self.ch, self.cams, self.bev_margin = cfg.get("ch", 3), cfg.get("cams", 1), cfg.get("bev_margin", 0.15)
         self.chan_off = cfg.get("chan_off", "")
         self.motion, self.prev = cfg.get("motion", False), None    # v6: 0.2초 전 장애물 (G, 그때 위치)
+        self.cvch, self.static = cfg.get("cvch", False), None     # v7: 등속 추적 미래 위치 채널 (주행 때 랙·벽 지도는 set_static으로)
+        self.cc = CvChan() if self.cvch else None
         self.wm = build(self.ch)
         self.wm.load_state_dict(torch.load(ckpt, map_location=DEV))
         self.wm.eval()
@@ -318,6 +388,11 @@ class Lookahead:
 
     def reset(self):
         self.state, self.prev = None, None
+        self.cc = CvChan(self.static) if self.cvch else None
+
+    def set_static(self, gridmap):
+        self.static = gridmap
+        self.cc = CvChan(self.static) if self.cvch else None
 
     @torch.no_grad()
     def observe(self, bev, act, rgb=None, pose=None):
@@ -326,6 +401,9 @@ class Lookahead:
             img = np.array(img, copy=True)
             img[..., 0] = warp_prev(self.prev[0], self.prev[1], pose) if (self.prev is not None and pose is not None) else 0
             self.prev = (np.asarray(bev)[..., 1].copy(), pose)
+        if self.cvch:                                             # 학습과 같게: R = 등속 추적 미래 위치
+            img = np.array(img, copy=True)
+            img[..., 0] = self.cc.step(bev, pose)
         data = self.wm.preprocess({"image": img[None, None],
                                    "action": (np.asarray(act, np.float32) / ACT_SCALE)[None, None],
                                    "is_first": np.array([[float(self.state is None)]], np.float32),
@@ -388,6 +466,15 @@ def selftest():
     assert warp_prev(g, (0, 0, 0), (0, 0, 0))[20, 40] == 255                         # 안 움직이면 그대로
     assert warp_prev(g, (0, 0, 0), (BEV_CELL, 0, 0))[21, 40] == 255                 # 0.15m 앞으로 가면 한 줄 가까워짐
     assert warp_prev(g, (0, 0, 0), (0, BEV_CELL, 0))[20, 41] == 255                 # 0.15m 왼쪽으로 가면 한 칸 오른쪽에 보임
+    cc = CvChan()                                                  # v7: 정지 랙은 안 그리고, 오른쪽→왼쪽 1m/s로 지나는 사람은 앞쪽(왼쪽)에 그린다
+    for k in range(12):
+        b = np.zeros((RES, RES, 3), np.uint8)
+        b[..., 2] = 255                                            # 보이는 바닥
+        b[10:14, 5:9, 1], b[10:14, 5:9, 2] = 255, 0                # 랙 (안 움직임)
+        b[20:22, 50 - k:52 - k, 1], b[20:22, 50 - k:52 - k, 2] = 255, 0   # 사람: 0.2초에 한 칸(0.15m) → 0.75m/s 왼쪽(열 감소)
+        R = cc.step(b, (0.0, 0.0, 0.0))
+    assert R[10:14, 5:9].max() == 0, "정지물에 미래 위치가 그려짐"
+    assert R[19:23, 30:39].max() > 0 and R[19:23, 41:].max() == 0, "움직이는 방향 앞쪽에만 그려야 함"
 
     assert auroc(np.array([0.1, 0.4, 0.35, 0.8]), np.array([0, 0, 1, 1])) == 0.75
     cal = platt(np.r_[np.full(90, 0.5), np.full(10, 0.9)], np.r_[np.zeros(85), np.ones(5), np.zeros(5), np.ones(5)])
@@ -432,6 +519,7 @@ if __name__ == "__main__":
     ap.add_argument("--cams", type=int, default=1, help="데이터의 깊이 카메라 수 (v5 = 3, 360°) — config.json에 적어 주행 때 같은 BEV를 만든다")
     ap.add_argument("--bev-margin", type=float, default=0.15, help="BEV 초록을 지도 몇 m 안에서 지웠나 (v5 = 0, 안 지움)")
     ap.add_argument("--seed", type=int, default=0, help="학습 난수 (같은 설정 다시 돌려 차이가 우연인지 볼 때)")
+    ap.add_argument("--cvch", action="store_true", help="v7: R 채널에 등속 추적으로 그린 움직이는 물체의 2초 앞 위치")
     ap.add_argument("--motion", action="store_true", help="v6: R 채널에 0.2초 전 장애물(AGV 움직임만큼 옮김)")
     ap.add_argument("--train", action="store_true")
     ap.add_argument("--eval", action="store_true")
@@ -439,10 +527,11 @@ if __name__ == "__main__":
     ap.add_argument("--show", type=int, nargs="*", help="검증 충돌 에피소드 몇 편을 그림으로 (충돌 1.4초 전 시점)")
     a = ap.parse_args()
     CONT_SCALE, TERM_FRAC = a.cont_scale, a.term_frac
-    CAMS, BEV_MARGIN, VAL_MAX, IMG_SCALE, CHAN_OFF, MOTION, SEED = a.cams, a.bev_margin, a.val_max, a.img_scale, a.chan_off, a.motion, a.seed
+    CAMS, BEV_MARGIN, VAL_MAX, IMG_SCALE, CHAN_OFF, MOTION, SEED, CVCH = a.cams, a.bev_margin, a.val_max, a.img_scale, a.chan_off, a.motion, a.seed, a.cvch
     if a.eval and (a.out.expanduser() / "config.json").exists():
         CHAN_OFF = json.loads((a.out.expanduser() / "config.json").read_text()).get("chan_off", "")
         MOTION = json.loads((a.out.expanduser() / "config.json").read_text()).get("motion", False)
+        CVCH = json.loads((a.out.expanduser() / "config.json").read_text()).get("cvch", False)
     CH = 6 if a.rgb else 3
     if a.eval and (a.out.expanduser() / "config.json").exists():              # 평가는 학습 때 채널을 따른다
         CH = json.loads((a.out.expanduser() / "config.json").read_text())["ch"]

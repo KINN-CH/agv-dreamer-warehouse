@@ -34,7 +34,7 @@ ap.add_argument("--map", default="full", choices=["full", "racks"],
                 help="AGV가 처음 아는 지도: full = 장면 전체, racks = 랙·벽만 (물건은 주행 중 카메라로 발견). 충돌 판정은 늘 전체")
 ap.add_argument("--run", action="store_true")
 ap.add_argument("--hazards", default="", help="쉼표로: box,person,crossing,forklift")
-ap.add_argument("--conds", default="none,respond", help="--hazards 비교 조건, 쉼표로: none,respond,cv,wm")
+ap.add_argument("--conds", default="none,respond", help="--hazards 비교 조건, 쉼표로: none,respond,cv,wm,cvwm(Dreamer+등속 결합)")
 ap.add_argument("--wm-ckpt", default="", help="cond wm: 월드모델 체크포인트 (src/wm_bev.py)")
 ap.add_argument("--tag", default="", help="--hazards 결과 폴더 이름 뒤에 붙임")
 ap.add_argument("--tau", type=float, default=0.1, help="앞보기: 2초 충돌 위험이 이보다 낮은 가장 빠른 속도를 고른다")
@@ -995,6 +995,8 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
         record = True                                              # 앞보기는 기록과 같은 BEV·행동을 쓴다
         if hasattr(look, "reset"):
             look.reset()
+        if hasattr(look, "set_static"):                            # v7: 등속 추적 채널은 AGV가 아는 랙·벽 지도로 정지물을 뺀다
+            look.set_static(fine)
     pending, decisions, compute_ms, stop_steps, last_v, last_w = None, [], [], 0, 1.0, 0.0
     prev_cap, up_n = None, 0                                        # --decide score: 가속 흔들림 방지
     still_since = None                                              # --escape: 앞보기가 정지(≤0)를 고르기 시작한 시각
@@ -1160,6 +1162,11 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
                         risks = look.risks(cands)
                     else:
                         risks = look.risks([(sp, kappa * sp if sp > 0 else 0.0) for sp in nav.SPEEDS])
+                    if isinstance(look, CvWm):                       # v7: 등속 예측 위험과 합침 (속도 후보 5개만)
+                        look.cv.update(t, navi.unconfirmed(obs) if len(obs) else obs)
+                        ahead = np.r_[[est[:2]], navi.pp.path[navi.pp.k:navi.pp.k + 60]]
+                        rc = look.cv.risks(ahead, 1.0, front=BODY_FRONT, back=-BODY_BACK, half_w=BODY_HALF_W)
+                        risks = [(max(a[0], b[0]), min(a[1], b[1])) for a, b in zip(risks, rc)] + list(risks[len(rc):])
                 if args.decide == "score":
                     cap = nav.choose_speed_score(risks, args.lam)
                     if prev_cap is not None and cap > prev_cap:     # 감속은 즉시, 가속은 3번(0.6초) 연속 원할 때만
@@ -1272,6 +1279,31 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
             if k_ in rec:
                 res["data"][k_] = rec[k_]
     return res, frames
+
+
+class CvWm:
+    """v7 (10-20): Dreamer + 등속 예측 결합 — 속도 후보마다 두 위험 중 큰 값 (둘 다 안전하다고 할 때만 그 속도 허용).
+    어려운 장면 600개에서 두 방법이 서로 다른 장면에서 실패(등속만 성공 57 · Dreamer만 성공 33)한 것을 메운다."""
+
+    def __init__(self, wm):
+        self.wm, self.cv = wm, nav.Tracker()
+        self.cams, self.bev_margin, self.ch = wm.cams, wm.bev_margin, wm.ch
+
+    state = property(lambda self: self.wm.state)
+
+    def reset(self):
+        self.wm.reset()
+        self.cv = nav.Tracker()
+
+    def observe(self, *a, **k):
+        self.wm.observe(*a, **k)
+
+    def set_static(self, gridmap):
+        if hasattr(self.wm, "set_static"):
+            self.wm.set_static(gridmap)
+
+    def risks(self, cands):
+        return self.wm.risks(cands)
 
 
 def path_rollout(pp, x, y, yaw, sp, steps=10, dt=0.2):
@@ -1699,7 +1731,7 @@ def eval5(out: Path, conds):
     sim = setup(hazards=True)
     pool = sim[-1]
     wm = None
-    if "wm" in conds:
+    if "wm" in conds or "cvwm" in conds:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
         import wm_bev
         wm = wm_bev.look_from(Path(args.wm_ckpt).expanduser())   # .txt = v7 앙상블
@@ -1737,7 +1769,7 @@ def eval5(out: Path, conds):
         for cond in conds:
             if args.rule_first and cond != "respond" and not (scen.get("respond") or {}).get("contact"):
                 continue                                            # 영상 후보 찾기: 규칙이 무사하면 건너뜀
-            look = nav.Tracker() if cond == "cv" else {"wm": wm}.get(cond)   # cv = 등속 예측 기준선 (B′)
+            look = nav.Tracker() if cond == "cv" else (CvWm(wm) if cond == "cvwm" else {"wm": wm}.get(cond))   # cv = 등속 예측 기준선 (B′) · cvwm = v7 결합
             if args.rep >= 0 and wm is not None:                       # 평가 v2: 상상 샘플 난수 고정 (장면·반복마다)
                 wm_bev.torch.manual_seed(zlib.crc32(f"{env}-{ri}-{seed}-{typ}-{cond}-{args.rep}".encode()))
             run_acts = [dict(a, move=dict(a["move"])) if a.get("move") else dict(a) for a in acts]

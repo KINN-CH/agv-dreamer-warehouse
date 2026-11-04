@@ -1,0 +1,19 @@
+{
+ "port": "/dev/ttyACM0",
+ "ckpt": "~/rc/models/rc2/wm_3000.pt",
+ "runs": "~/rc/runs",
+ "cams": [
+  {"role": "front", "serial": "936322072217", "yaw_deg": 0,   "back_from_bumper": 0.0,  "left_of_center": 0.0},
+  {"role": "left",  "serial": "117222250968", "yaw_deg": 90,  "upside_down": true, "back_from_bumper": 0.10, "left_of_center": 0.08},
+  {"role": "right", "serial": "046122250128", "yaw_deg": -90, "upside_down": true, "back_from_bumper": 0.10, "left_of_center": -0.08}
+ ],
+ "gyro_serial": "046122250128", "gyro_axis": "y", "gyro_sign": 1.0,
+ "pixel_step": 2, "obs_z": [0.04, 0.45], "floor_z": 0.025, "floor_k": 0.008, "free_fill": true,
+ "car_length": 0.30, "car_width": 0.20, "track": 0.17,
+ "vmax": 0.20, "pwm_min": 80, "pwm_floor": 110, "kick_pwm": 130, "kick_s": 0.4, "pwm_per_mps": 580, "right_ratio": 1.0, "left_sign": 1, "right_sign": 1,
+ "samples": 4, "tau": 0.07, "horizon": 10, "laser_power": 300, "use_cv": true, "cv_max_rate": 0.5, "cv_max_size": 0.8, "cv_range": 3.0, "cv_gate": 0.5, "cv_window": 1.0, "cv_max_speed": 2.0, "cv_min_speed": 0.3, "cv_min_n": 4, "cv_bg_s": [0.4, 1.4], "cv_hold_s": 1.0, "cv_margin": 0.3, "center_k": 0.6, "center_cap": 1.2, "center_max": 15, "wall_hold_s": 1.0,
+ "stop_dist": 0.25, "spin_after_s": 2.0, "min_floor_pts": 50, "max_run_s": 0,
+ "motor_cal": {"levels": [120, 160, 200], "spins": [150, 200], "seg_s": 1.5, "gap_s": 0.5, "verify_v": 0.15}, "wheel_track_m": 0.17, "motor_table": {"fwd_ratio": [[120, 1.0], [200, 1.0]], "back_ratio": [[120, 1.0], [200, 1.0]], "fwd_speed": [[120, 0.15], [160, 0.3]], "back_speed": [[130, 0.05], [160, 0.33]], "spin_min_pwm": 150}, "double_press_s": 3.5, "spin_pwm": 90, "spin_boost_max": 50.0, "spin_rate": [0.5, 1.2], "escape_back_v": 0.15, "escape_back_s": 0.8, "escape_turn_max_s": 4.0, "escape_max_deg": 90, "blind_valid": 0.25,
+ "side_margin": 0.08, "w_goal": 1.0, "free_cap": 1.2, "need_free": 0.6, "steer_k": 0.5, "w_max": 0.35, "dw_max": 0.2, "mem_s": 0.0, "odo_scale": 1.0, "wait_escape_s": 8.0, "pass_free": 1.0, "spin_lead_s": 0.3, "flip_s": 20.0, "lane_deg": 10, "geo_slow": false, "lane_k": 0.6, "steer_damp": 0.5, "bypass_after_s": 2.0, "bypass_near": 1.3, "block_dist": 0.0, "bypass_deg": 50, "bypass_s": 10.0, "ramp_s": 0.0, "commit_s": 3.0, "rule_stop": 0.6, "rule_slow": 1.2, "imagine": true, "arrive_dist": 0.9,
+ "trim_init": {"fwd": 0.0, "back": 0.0}, "trim_kp": 12.0, "trim_learn_w": 0.1, "trim_learn_v": 0.12, "trim_ki": 0.0, "trim_max": 20.0, "hold_s": 0.6, "tau_urgent": 0.15
+}

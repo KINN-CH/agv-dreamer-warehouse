@@ -86,6 +86,8 @@ ap.add_argument("--dump-vis", action="store_true", help="--demo: 0.2초마다 3�
 ap.add_argument("--top-cam", action="store_true", help="영상용 카메라를 AGV 위 9m 내려다보기로 (640×640, GIF는 이 화면만)")
 ap.add_argument("--follow-cam", type=float, default=0.0, help="영상용 카메라가 AGV 위 H m를 따라가며 내려다봄 (창고 기준 방향 고정 = 길찾기 지도와 같은 방향, 천장보다 낮게)")
 ap.add_argument("--gif-all", action="store_true", help="--eval5: 모든 장면·조건의 GIF 저장")
+ap.add_argument("--real-depth", action="store_true", help="11-03 RC카 실측에 맞춘 깊이: 빈 픽셀(앞 10%+, 옆 22%+, 멀수록 늘어남) · 거리² 잡음 · 거리별 바닥/장애물 기준(rc/car.py split과 같게) · 옆 카메라 0.4m 안 못 봄")
+ap.add_argument("--rc", action="store_true", help="RC카 (10-29): Jetbot 차체 + 실제 RC카 크기 30×20cm · 깊이 카메라 3대(앞·좌·우, 높이 0.15m, 화각 87°, 옆은 0.3m 안 못 봄) · 장애물 높이 0.04~0.45m — v5c를 RC카에 맞춰 이어 학습할 데이터")
 ap.add_argument("--fixed-cam", default="", help="영상용 카메라를 창고 바닥 고정 위치 X,Y,높이에서 내려다보기로 (예 -6.3,-10.8,10)")
 args = ap.parse_args()
 
@@ -126,6 +128,13 @@ Z_BAND = (0.05, 1.0)        # 격자 지도에 넣을 높이 — 바닥(0)은 �
 WHEEL_R, WHEEL_BASE = 0.081, 0.579
 BODY_FRONT, BODY_BACK, BODY_HALF_W = 0.398, -1.033, 0.33
 ROBOT_R = 0.7               # 계획 때 기준점이 장애물에서 떨어질 거리 — 차체 반폭 0.33 + 회전 때 뒤쪽이 안쪽으로 파고드는 몫
+ROBOT_USD = "/Isaac/Robots/Idealworks/iwhub/iw_hub.usd"
+SPAWN_Z = 0.02
+if args.rc:                 # RC카: 바퀴는 Jetbot(반지름 0.0325, 간격 0.1125), 충돌 판정 차체는 실제 RC카 30×20cm (기준점 = 바퀴 축 가운데)
+    WHEEL_R, WHEEL_BASE = 0.0325, 0.1125
+    BODY_FRONT, BODY_BACK, BODY_HALF_W = 0.15, -0.15, 0.10
+    ROBOT_R = 0.3
+    ROBOT_USD, SPAWN_Z = "/Isaac/Robots/NVIDIA/Jetbot/jetbot.usd", 0.04
 ENTRANCE = (-10.4, -18.0)   # 하역장 아래쪽 가운데, +y(랙 쪽)를 바라봄 (뒤따르는 카메라가 벽 안쪽에 오게 남쪽 벽에서 5.4m)
 ZONES = {f"A-{k + 1}": (x, 17.0) for k, x in enumerate([-22.83, -17.93, -12.98, -7.98, -3.03, 1.95])}  # 랙 사이 통로 가운데
 ROUTES = [("입구", z) for z in ZONES] + [("A-2", "A-5"), ("A-6", "A-1")]
@@ -155,6 +164,8 @@ def open_ok(P):
 TIMEOUT = 150.0                 # 실행당 최대 시뮬 시간(초)
 SENSE_EVERY, REC_EVERY = 3, 6   # 3스텝마다 감지(10Hz), 6스텝마다 GIF 한 장(5fps → GIF 10fps로 2배속)
 SENSE_Z, SENSE_RANGE = (0.1, 1.0), 5.0   # 장애물로 볼 점: 바닥 위 0.1~1.0m, 5m 안. 바닥 점(0.05m 아래)은 '비었음' 증거
+if args.rc:                                 # RC카: 책상 상판 밑은 지나가고 의자 바퀴(3~8cm)는 막힘 (rc/car.py와 같은 기준)
+    SENSE_Z = (0.04, 0.45)
 PARK = np.array([0.0, 60.0, 0.0])        # 안 쓰는 물체를 치워 두는 곳(창고 밖)
 # 떨어진 상자 — 창고 소품. 처음부터 바닥에 놓여 있다 (물리로 떨어뜨리지 않음, 움직이지 않는 충돌체)
 BOX_TYPES = ["SM_CardBoxA_01", "SM_CardBoxB_01", "SM_CardBoxD_01"]
@@ -172,7 +183,11 @@ CLUTTER = ["pallet_load", "cage"]                                 # v5 바닥 �
 EXTRA_SENSE = []                                                 # v5: 뒤쪽 깊이 카메라 2대
 FORK_URL = "/Isaac/Props/Forklift/forklift.usd"
 V_AGV = 1.0                     # 움직이는 돌발의 출발 시점을 맞출 때 쓰는 AGV 속도 추정
+if args.rc:
+    V_AGV = 0.25                # RC카 주행 속도 기준으로 돌발 출발 거리(D)를 정한다 — 느린 차에도 P 근처에서 만나게
 SENSE_FOCAL = 0.6               # 감지용 깊이 카메라 초점거리 → 가로 화각 약 120° (녹화용 앞 카메라 60°와 따로)
+if args.rc:
+    SENSE_FOCAL = 0.6 * math.tan(math.radians(60)) / math.tan(math.radians(43.5))   # 같은 센서 폭에서 가로 화각 87° (RealSense D435·D455)
 
 
 def bbox(stage, path):
@@ -283,10 +298,10 @@ def setup(hazards=False, chase_cam=True):
     root = get_assets_root_path()
     add_reference_to_stage(env_url(), "/World/env")
     UsdLux.DomeLight.Define(stage, "/World/dome").CreateIntensityAttr(800)
-    add_reference_to_stage(root + "/Isaac/Robots/Idealworks/iwhub/iw_hub.usd", "/World/agv")
+    add_reference_to_stage(root + ROBOT_USD, "/World/agv")
     agv = world.scene.add(WheeledRobot(prim_path="/World/agv", name="agv", create_robot=False,
                                        wheel_dof_names=["left_wheel_joint", "right_wheel_joint"],
-                                       position=np.array([*ENTRANCE, 0.02])))
+                                       position=np.array([*ENTRANCE, SPAWN_Z])))
     small = args.v5 and not chase_cam                               # v5 수집: 앞 RGB는 기록용 64×64면 된다
     front = Camera(prim_path="/World/agv/chassis/front_cam", translation=np.array([0.36, 0, 0.25]),
                    frequency=FPS, resolution=(64, 64) if small else (320, 240))
@@ -303,14 +318,17 @@ def setup(hazards=False, chase_cam=True):
         chase = Camera(prim_path="/World/agv/chassis/chase_cam", translation=np.array([0.3, 0, 9.0]), frequency=FPS,
                        resolution=(640, 640), orientation=euler_angles_to_quat(np.array([0, 90, 0]), degrees=True))
     SENSE_RES = (160, 120) if args.v5 else (320, 240)               # v5: 5m에서 점 간격 ~6.5cm — BEV 칸(15cm)엔 충분
-    sense = Camera(prim_path="/World/agv/chassis/sense_cam", translation=np.array([0.36, 0, 0.25]),
+    sense = Camera(prim_path="/World/agv/chassis/sense_cam", translation=np.array([BODY_FRONT, 0, 0.15] if args.rc else [0.36, 0, 0.25]),
                    frequency=FPS, resolution=SENSE_RES)
     pool = add_pool(stage, root) if hazards else {}
     EXTRA_SENSE.clear()
     if args.v5:                                                     # 왼쪽·오른쪽 옆면 가운데(±90°) + 뒷면(180°) — 앞 카메라와 합쳐 360°
-        for name, tx, ty, yd in (("sense_l", -0.32, BODY_HALF_W + 0.01, 90.0), ("sense_r", -0.32, -BODY_HALF_W - 0.01, -90.0),
-                                 ("sense_b", BODY_BACK - 0.01, 0.0, 180.0)):
-            EXTRA_SENSE.append(Camera(prim_path=f"/World/agv/chassis/{name}", translation=np.array([tx, ty, 0.25]),
+        sides = ((("sense_l", BODY_FRONT - 0.10, BODY_HALF_W + 0.01, 90.0), ("sense_r", BODY_FRONT - 0.10, -BODY_HALF_W - 0.01, -90.0))
+                 if args.rc else                                    # RC카: 옆 2대(앞 범퍼 10cm 뒤), 뒤 카메라 없음
+                 (("sense_l", -0.32, BODY_HALF_W + 0.01, 90.0), ("sense_r", -0.32, -BODY_HALF_W - 0.01, -90.0),
+                  ("sense_b", BODY_BACK - 0.01, 0.0, 180.0)))
+        for name, tx, ty, yd in sides:
+            EXTRA_SENSE.append(Camera(prim_path=f"/World/agv/chassis/{name}", translation=np.array([tx, ty, 0.15 if args.rc else 0.25]),
                                       frequency=FPS, resolution=SENSE_RES,
                                       orientation=euler_angles_to_quat(np.array([0, 0, yd]), degrees=True)))
     world.reset()
@@ -318,7 +336,7 @@ def setup(hazards=False, chase_cam=True):
         c.initialize()
         c.set_focal_length(SENSE_FOCAL)
         c.add_distance_to_image_plane_to_frame()
-        c.set_clipping_range(0.05, 100.0)                           # 기본(1m)이면 1m 안 물체가 안 보인다 (10-09 발견)
+        c.set_clipping_range((0.40 if args.real_depth else 0.30) if args.rc else 0.05, 100.0)      # 기본(1m)이면 1m 안 물체가 안 보인다 (10-09 발견). RC카 옆 D455는 0.3m 안 못 봄 (실측 하위 5% 0.31m)
     for c in (front, chase, sense):
         if c is None:
             continue
@@ -327,7 +345,7 @@ def setup(hazards=False, chase_cam=True):
     sense.set_focal_length(SENSE_FOCAL)
     sense.add_distance_to_image_plane_to_frame()
     if args.v5:
-        sense.set_clipping_range(0.05, 100.0)                       # 기본 clipping range (1m, 1e6)은 1m 안을 렌더하지 않는다
+        sense.set_clipping_range(0.16 if args.rc else 0.05, 100.0)  # 기본 clipping range (1m, 1e6)은 1m 안을 렌더하지 않는다. RC카 앞 D435 최소 0.16m
     ctrl = DifferentialController(name="ctrl", wheel_radius=WHEEL_R, wheel_base=WHEEL_BASE)
     if args.stream and chase is not None:                        # 스트림 화면 = AGV 뒤따르는 카메라
         from omni.kit.viewport.utility import get_active_viewport
@@ -940,6 +958,9 @@ def arrange(pool, acts):
         place(pool[a["kind"]][a["i"]], a["x"], a["y"], a["heading"])
 
 
+DEPTH_RNG = np.random.default_rng()
+
+
 def sense_points(cam, x, y, yaw, est=None):
     """감지 카메라 깊이 → 월드 점. (장애물 x, y: 바닥 위 0.1~1.0m·5m 안·차체 밖, 바닥 x, y: 5m 안 바닥 점 일부).
     est = 추정 자세 (ex, ey, eyaw)면 점을 추정 좌표로 옮긴다 — 로봇 기준 위치는 정확하고 지도와의 겹침만 어긋난다."""
@@ -947,12 +968,24 @@ def sense_points(cam, x, y, yaw, est=None):
     if p.ndim != 2 or not len(p):
         return np.zeros((0, 2)), np.zeros((0, 2))
     p = p[np.isfinite(p).all(1)]
-    near = np.hypot(p[:, 0] - x, p[:, 1] - y) < SENSE_RANGE
-    o = p[near & (p[:, 2] > SENSE_Z[0]) & (p[:, 2] < SENSE_Z[1])]
+    if args.real_depth:                                         # 11-03: 실제 RealSense처럼 (rc/car.py 기록: 바닥 쪽 빈 픽셀 앞 13% · 옆 27%)
+        r_ = np.hypot(p[:, 0] - x, p[:, 1] - y)
+        side = "sense_l" in cam.prim_path or "sense_r" in cam.prim_path
+        keep = DEPTH_RNG.random(len(p)) > (0.22 if side else 0.10) + 0.03 * r_
+        p, r_ = p[keep], r_[keep]
+        p = p + DEPTH_RNG.normal(0.0, 1.0, p.shape) * (0.002 + 0.0015 * r_ ** 2)[:, None]
+        tol = 0.025 + 0.008 * r_ ** 2                               # car.py: floor_z + floor_k·r²
+        near = r_ < SENSE_RANGE
+        o = p[near & (p[:, 2] > np.maximum(SENSE_Z[0], tol + 0.01)) & (p[:, 2] < SENSE_Z[1])]
+        fl = near & (np.abs(p[:, 2]) < tol)
+    else:
+        near = np.hypot(p[:, 0] - x, p[:, 1] - y) < SENSE_RANGE
+        o = p[near & (p[:, 2] > SENSE_Z[0]) & (p[:, 2] < SENSE_Z[1])]
+        fl = near & (p[:, 2] < (0.025 if args.rc else 0.05))
     dx, dy = o[:, 0] - x, o[:, 1] - y
     u, v = math.cos(yaw) * dx + math.sin(yaw) * dy, -math.sin(yaw) * dx + math.cos(yaw) * dy
     o = o[~((u > BODY_BACK - 0.1) & (u < BODY_FRONT + 0.1) & (np.abs(v) < BODY_HALF_W + 0.1))]
-    f = p[near & (p[:, 2] < 0.05)][::2 if args.v5 else 8]
+    f = p[fl][::2 if args.v5 else 8]
     o, f = o[:, :2], f[:, :2]
     if est is not None and tuple(est) != (x, y, yaw):
         def to_est(q):
@@ -1006,7 +1039,7 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
         return {"arrived": False, "contact": False, "note": "경로 없음"}, []
     plan0 = navi.pp.path[::10].round(2).tolist()
     world.reset()
-    agv.set_world_pose(position=np.array([*start, 0.02]), orientation=yaw_quat(yaw0))
+    agv.set_world_pose(position=np.array([*start, SPAWN_Z]), orientation=yaw_quat(yaw0))
     if args.real_motion:                                            # 사람·지게차를 실제 같은 움직임으로 (결정적 — 조건마다 같은 움직임)
         realize_all(acts, pool, truth or fine)
     arrange(pool, acts)
@@ -1222,12 +1255,12 @@ def drive(sim, start, goal, fine, acts, sense, yaw0=math.pi / 2, rand=None, reco
             last_v, last_w = abs(v), w
         if rand is not None:
             if t >= f_until:
-                factor, f_until = rand.choice([0.0, 0.3, 0.6, 1.0]), t + rand.uniform(0.8, 2.5)
+                factor, f_until = rand.choice([0.3, 0.6, 1.0, 1.0] if args.rc else [0.0, 0.3, 0.6, 1.0]), t + rand.uniform(0.8, 2.5)   # RC카: 서 있는 구간이 많으면 장애물에 다가가는 장면이 거의 없다 (시험 수집 평균 0.03m/s)
                 rmode = "scale"
                 if args.rand_v6:                                    # v6: 후진·회전 데이터 보강 (0.6% → 수%)
                     u_ = rand.random()
-                    if u_ < 0.25:
-                        rmode, rv, rw = "back", -rand.uniform(0.15, 0.3), rand.uniform(-0.6, 0.6)
+                    if u_ < (0.12 if args.rc else 0.25):
+                        rmode, rv, rw = "back", -rand.uniform(0.15, 0.3) * (0.5 if args.rc else 1.0), rand.uniform(-0.6, 0.6)   # RC카: 후진도 최고 속도에 맞춰 (안 그러면 전진과 같아 제자리걸음)
                         f_until = t + rand.uniform(0.5, 1.5)
                     elif u_ < 0.45:
                         rmode, rw = "weave", rand.uniform(-0.5, 0.5)
@@ -1567,8 +1600,15 @@ def collect5(out: Path, n_eps: int, first: int):
             path = nav.plan(cm, start, goal, robot_r=ROBOT_R, soft_r=1.5)
             if path is None or len(path) < 2:
                 continue
+            if args.rc:                                             # RC카는 느려(≤0.3m/s) 75초에 12m 남짓 — 경로를 12m로 잘라 위험 상황이 그 안에 놓이게
+                seg = np.r_[0.0, np.cumsum(np.hypot(*np.diff(np.asarray(path, float), axis=0).T))]
+                if seg[-1] < 9.0:                                   # 움직이는 위험은 경로 9m 이상 필요
+                    continue
+                cut = int(np.searchsorted(seg, 12.0))
+                path = [tuple(q) for q in np.asarray(path, float)[:cut + 1]]
+                goal, gname = tuple(path[-1]), gname + "(12m)"
             acts, kind, ykind = [], None, None
-            if rng.random() < (0.35 if args.reach else 0.3):
+            if rng.random() < (0.5 if args.rc else 0.35 if args.reach else 0.3):   # RC카: 덮치는 위험을 더 자주 (시험 수집 충돌 2/15)
                 kind = rng.choices(KINDS13, [2 if k in FAST else 1 for k in KINDS13])[0] if args.reach else rng.choice(KINDS13)
                 try:
                     acts += scenario(kind, rng, path, full, pool, start, goal)
@@ -1593,11 +1633,12 @@ def collect5(out: Path, n_eps: int, first: int):
             if args.reach and not reachable(full, pool, acts, start, goal):
                 print("wm5 건너뜀", ep, "길 없음 (실제 세계 + 바닥 물건)", flush=True)   # 학습 데이터에서 뺀다 (사용자 10-09)
                 continue
-            policy = rng.choices(["respond", "random", "none", "random_blind"], [25, 45, 10, 20] if args.rand_v6 else [35, 35, 15, 15])[0]
+            policy = rng.choices(["respond", "random", "none", "random_blind"],
+                                 [20, 40, 15, 25] if args.rc else [25, 45, 10, 20] if args.rand_v6 else [35, 35, 15, 15])[0]
             yaw0 = START_YAW if sname == "입구" else math.atan2(path[1][1] - path[0][1], path[1][0] - path[0][0])
             t0 = time.time()
             r, frames = drive(sim, start, goal, fine, acts, sense=policy in ("respond", "random"), yaw0=yaw0,
-                              rand=rng if policy.startswith("random") else None, record=True, t_max=60.0,
+                              rand=rng if policy.startswith("random") else None, record=True, t_max=75.0 if args.rc else 60.0,
                               sense_every=REC_EVERY, truth=full)
             if "data" not in r:
                 print("wm5 건너뜀", ep, r.get("note"), flush=True)

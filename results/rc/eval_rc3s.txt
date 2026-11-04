@@ -1,0 +1,37 @@
+Encoder CNN shapes: {'image': (64, 64, 3)}
+Encoder MLP shapes: {}
+Decoder CNN shapes: {'image': (64, 64, 3)}
+Decoder MLP shapes: {}
+/w/third_party/dreamerv3-torch/tools.py:750: FutureWarning: `torch.cuda.amp.GradScaler(args...)` is deprecated. Please use `torch.amp.GradScaler('cuda', args...)` instead.
+  self._scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+Optimizer model_opt has 15685763 variables.
+rc2-3000 기준 7%: 움직이는 사람 7번 0.5초↑ 미리 71% · 멈춘 것 6번 0.5초↑ 미리 33% · 빈 곳 괜히 5.6%
+rc2-3000 기준 10%: 움직이는 사람 7번 0.5초↑ 미리 57% · 멈춘 것 6번 0.5초↑ 미리 17% · 빈 곳 괜히 3.6%
+Encoder CNN shapes: {'image': (64, 64, 3)}
+Encoder MLP shapes: {}
+Decoder CNN shapes: {'image': (64, 64, 3)}
+Decoder MLP shapes: {}
+Optimizer model_opt has 15685763 variables.
+rc3s-500 기준 7%: 움직이는 사람 7번 0.5초↑ 미리 57% · 멈춘 것 6번 0.5초↑ 미리 33% · 빈 곳 괜히 6.6%
+rc3s-500 기준 10%: 움직이는 사람 7번 0.5초↑ 미리 29% · 멈춘 것 6번 0.5초↑ 미리 33% · 빈 곳 괜히 3.9%
+Encoder CNN shapes: {'image': (64, 64, 3)}
+Encoder MLP shapes: {}
+Decoder CNN shapes: {'image': (64, 64, 3)}
+Decoder MLP shapes: {}
+Optimizer model_opt has 15685763 variables.
+rc3s-1000 기준 7%: 움직이는 사람 7번 0.5초↑ 미리 43% · 멈춘 것 6번 0.5초↑ 미리 33% · 빈 곳 괜히 5.5%
+rc3s-1000 기준 10%: 움직이는 사람 7번 0.5초↑ 미리 14% · 멈춘 것 6번 0.5초↑ 미리 17% · 빈 곳 괜히 2.0%
+Encoder CNN shapes: {'image': (64, 64, 3)}
+Encoder MLP shapes: {}
+Decoder CNN shapes: {'image': (64, 64, 3)}
+Decoder MLP shapes: {}
+Optimizer model_opt has 15685763 variables.
+rc3s-1500 기준 7%: 움직이는 사람 7번 0.5초↑ 미리 86% · 멈춘 것 6번 0.5초↑ 미리 67% · 빈 곳 괜히 12.9%
+rc3s-1500 기준 10%: 움직이는 사람 7번 0.5초↑ 미리 86% · 멈춘 것 6번 0.5초↑ 미리 67% · 빈 곳 괜히 9.7%
+Encoder CNN shapes: {'image': (64, 64, 3)}
+Encoder MLP shapes: {}
+Decoder CNN shapes: {'image': (64, 64, 3)}
+Decoder MLP shapes: {}
+Optimizer model_opt has 15685763 variables.
+rc3s-2000 기준 7%: 움직이는 사람 7번 0.5초↑ 미리 57% · 멈춘 것 6번 0.5초↑ 미리 50% · 빈 곳 괜히 9.4%
+rc3s-2000 기준 10%: 움직이는 사람 7번 0.5초↑ 미리 71% · 멈춘 것 6번 0.5초↑ 미리 50% · 빈 곳 괜히 8.7%

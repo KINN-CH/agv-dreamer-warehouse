@@ -47,6 +47,9 @@ CH = 3                                    # 입력 채널: 3 = BEV(깊이)만, 6
 ACT_SCALE = np.array([1.0, 1.2], np.float32)   # v, w를 대략 −1~1로
 BEV_ROW0, BEV_CELL = 44, 0.15            # isaac/nav.py와 같음 — AGV 기준점 줄, 칸 크기
 DEV = "cuda:0" if torch.cuda.is_available() else "cpu"
+SAVE_EVERY = 2000                         # 검증·저장 간격 (--save-every; 11-02 실제 데이터 이어 학습은 250 — 시범에서 2000스텝 좋고 3000스텝 나빠짐)
+INIT = None                               # 이어 학습할 가중치 (--init, 예 v5c를 RC카 데이터로 이어 학습)
+EXTRA_CFG = {}                            # config.json에 함께 적을 값 (--body-front: 기준점 → 앞면, RC카 0.15 · 창고 AGV 0.398)
 
 
 def load(data: Path):
@@ -315,18 +318,21 @@ def train(data: Path, out: Path, steps: int):
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps({"ch": CH, "cont_scale": CONT_SCALE, "term_frac": TERM_FRAC,
                                                  "cams": CAMS, "bev_margin": BEV_MARGIN, "img_scale": IMG_SCALE, "chan_off": CHAN_OFF,
-                                                 "motion": MOTION, "cvch": CVCH}))
+                                                 "motion": MOTION, "cvch": CVCH, **EXTRA_CFG, **({"init": str(INIT)} if INIT else {})}))
     print(f"학습 {len(eps['train'])}편 (충돌 {int(sum(e['term'][-1] for e in eps['train']))}) · "
           f"검증 {len(eps['val'])}편 (충돌 {int(sum(e['term'][-1] for e in eps['val']))})", flush=True)
     torch.manual_seed(SEED)
     wm = build()
+    if INIT:
+        wm.load_state_dict(torch.load(INIT, map_location=DEV))
+        print("이어 학습:", INIT, flush=True)
     rng, t0, log = np.random.default_rng(SEED), time.time(), []
     for step in range(1, steps + 1):
         _, _, m = wm._train(batch(eps["train"], rng))
         if step % 200 == 0:
             print(f"step {step}: 화면 {float(m['image_loss']):.1f} · 충돌 {float(m['cont_loss']):.4f} · KL {float(m['kl']):.2f}"
                   f" · {(time.time() - t0) / 60:.0f}분", flush=True)
-        if step % 2000 == 0 or step == steps:
+        if step % SAVE_EVERY == 0 or step == steps:
             wm.eval()
             r = evaluate(wm, eps["val"][::max(1, len(eps["val"]) // VAL_MAX)][:VAL_MAX])   # 학습 중 검증은 고르게 VAL_MAX편 (시간 절약)
             wm.train()
@@ -426,6 +432,21 @@ class Lookahead:
         return list(zip(np.atleast_1d(risk).tolist(), t_hit.mean(1).tolist()))
 
 
+@torch.no_grad()
+def _imagine(self, cand, steps=(4, 9)):
+    """후보 행동 하나로 2초를 한 번 상상해, steps칸(기본 1초·2초 뒤) BEV를 그림 (len(steps), 64, 64, 3) uint8
+    — 시연 화면용 '모델이 상상한 미래' (10-31). 그림은 고른 칸만 그려 계산을 줄인다."""
+    init = {k: v[:1] for k, v in self.state.items()}
+    fut = torch.tensor(np.repeat((np.asarray(cand, np.float32) / ACT_SCALE)[None, None], H, 1), device=DEV)
+    prior = self.wm.dynamics.imagine_with_action(fut, init)
+    feat = self.wm.dynamics.get_feat(prior)[:, list(steps)]
+    img = self.wm.heads["decoder"](feat)["image"].mode()[0, ..., :3]
+    return (img.clamp(0, 1) * 255).byte().cpu().numpy()
+
+
+Lookahead.imagine = _imagine
+
+
 class Ensemble:
     """v7: 따로 학습한 월드모델 여럿의 (보정된) 위험을 평균 — 같은 방법으로 학습해도 모델마다 멈춤·충돌 경향이 크게 달라서(v6 분석),
     한 번의 학습 결과에 기대지 않게 한다. 구성원마다 자기 입력 설정(움직임 채널 등)·보정값을 그대로 쓴다."""
@@ -521,6 +542,9 @@ if __name__ == "__main__":
     ap.add_argument("--seed", type=int, default=0, help="학습 난수 (같은 설정 다시 돌려 차이가 우연인지 볼 때)")
     ap.add_argument("--cvch", action="store_true", help="v7: R 채널에 등속 추적으로 그린 움직이는 물체의 2초 앞 위치")
     ap.add_argument("--motion", action="store_true", help="v6: R 채널에 0.2초 전 장애물(AGV 움직임만큼 옮김)")
+    ap.add_argument("--init", type=Path, help="이 가중치에서 이어 학습")
+    ap.add_argument("--save-every", type=int, default=2000, help="검증·저장 간격 (스텝)")
+    ap.add_argument("--body-front", type=float, help="config.json에 적을 기준점→앞면 거리 (rc/car.py가 2D 지도에서 차 위치를 맞출 때)")
     ap.add_argument("--train", action="store_true")
     ap.add_argument("--eval", action="store_true")
     ap.add_argument("--selftest", action="store_true")
@@ -532,6 +556,9 @@ if __name__ == "__main__":
         CHAN_OFF = json.loads((a.out.expanduser() / "config.json").read_text()).get("chan_off", "")
         MOTION = json.loads((a.out.expanduser() / "config.json").read_text()).get("motion", False)
         CVCH = json.loads((a.out.expanduser() / "config.json").read_text()).get("cvch", False)
+    INIT = a.init.expanduser() if a.init else None
+    SAVE_EVERY = a.save_every
+    EXTRA_CFG = {"body_front": a.body_front} if a.body_front is not None else {}
     CH = 6 if a.rgb else 3
     if a.eval and (a.out.expanduser() / "config.json").exists():              # 평가는 학습 때 채널을 따른다
         CH = json.loads((a.out.expanduser() / "config.json").read_text())["ch"]

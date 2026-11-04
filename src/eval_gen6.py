@@ -13,7 +13,7 @@ import wm_bev  # noqa: E402
 
 ck, train_dir, unseen = Path(sys.argv[1]), Path(sys.argv[2]), [Path(p) for p in sys.argv[3:]]
 cfg = json.loads((ck.parent / "config.json").read_text())
-wm_bev.CHAN_OFF, wm_bev.MOTION = cfg.get("chan_off", ""), cfg.get("motion", False)
+wm_bev.CHAN_OFF, wm_bev.MOTION, wm_bev.CVCH = cfg.get("chan_off", ""), cfg.get("motion", False), cfg.get("cvch", False)
 wm = wm_bev.build(cfg.get("ch", 3))
 wm.load_state_dict(torch.load(ck, map_location=wm_bev.DEV))
 wm.eval()

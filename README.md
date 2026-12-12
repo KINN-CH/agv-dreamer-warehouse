@@ -345,7 +345,7 @@ bash scripts/vm/demo.sh
 ```
 
 **학습된 가중치 및 예시 데이터:**
-- [Release v1.0-fairday](https://github.com/KINN-CH/agv-dreamer-warehouse/releases/tag/v1.0-fairday) — `agv-dreamer-rc2-model.zip`: 실차 최종 모델 `wm_3000.pt` + `config.json` + `train_log.json`. 압축을 풀어 `models/rc2/`에 둡니다 ([rc/deploy_rc2.sh](rc/deploy_rc2.sh)).
+- 실차(RC카) 최종 모델 가중치는 공개하지 않습니다 (2026-12-12 릴리스 v1.0-fairday 삭제). 결과는 아래 11장의 수치와 영상으로 확인할 수 있습니다.
 - [Release v0.1-midterm](https://github.com/KINN-CH/agv-dreamer-warehouse/releases/tag/v0.1-midterm) — 시뮬레이션 모델과 예시 데이터:
   - `agv-dreamer-v5c-model.zip` — `wm_22000.pt` + `config.json` + `train_log.json`(확률 보정값). 압축을 풀어 `models/`에 둡니다.
   - `agv-dreamer-sample-data.zip` — 학습 데이터 예시 10개 에피소드(충돌 5 · 무충돌 5, 창고 s003). 전체 2,305개는 위 수집 명령으로 재생성할 수 있습니다.
